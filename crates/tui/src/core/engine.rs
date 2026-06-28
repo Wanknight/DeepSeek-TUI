@@ -1043,7 +1043,7 @@ impl Engine {
         let tool_registry = match mode {
             AppMode::Agent | AppMode::Yolo => {
                 if self.config.features.enabled(Feature::Subagents) {
-                    let runtime = if let Some(client) = self.deepseek_client.clone() {
+                    if let Some(client) = self.deepseek_client.clone() {
                         let mut rt = SubAgentRuntime::new(
                             client,
                             self.session.model.clone(),
@@ -1068,18 +1068,14 @@ impl Engine {
                                 .with_mailbox(mailbox.clone())
                                 .with_cancel_token(cancel_token.clone());
                         }
-                        Some(rt)
+                        Some(
+                            builder
+                                .with_subagent_tools(self.subagent_manager.clone(), rt)
+                                .build(tool_context),
+                        )
                     } else {
-                        None
-                    };
-                    Some(
-                        builder
-                            .with_subagent_tools(
-                                self.subagent_manager.clone(),
-                                runtime.expect("sub-agent runtime should exist with active client"),
-                            )
-                            .build(tool_context),
-                    )
+                        Some(builder.build(tool_context))
+                    }
                 } else {
                     Some(builder.build(tool_context))
                 }

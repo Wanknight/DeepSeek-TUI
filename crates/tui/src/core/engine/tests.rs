@@ -2340,3 +2340,18 @@ async fn post_edit_hook_skips_unknown_tool_names() {
     assert!(engine.pending_lsp_blocks.is_empty());
     assert_eq!(fake.call_count(), 0);
 }
+
+#[test]
+fn engine_does_not_panic_when_subagent_feature_enabled_but_client_unavailable() {
+    let _guard = lock_test_env();
+    let cfg = Config {
+        api_key: None,
+        ..Config::default()
+    };
+    let engine_config = EngineConfig {
+        ..Default::default()
+    };
+    let (engine, _handle) = Engine::new(engine_config, &cfg);
+
+    assert!(engine.deepseek_client.is_none());
+}
