@@ -802,7 +802,20 @@ fn apply_pending_writes(pending: &[PendingWrite]) -> Result<(), ToolError> {
         };
 
         if let Err(err) = result {
-            rollback_pending_writes(&applied);
+            let rollback_errors = rollback_pending_writes(&applied);
+            if !rollback_errors.is_empty() {
+                let rollback_msg = rollback_errors
+                    .iter()
+                    .map(|(p, e)| format!("  {}: {}", p.display(), e))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(ToolError::execution_failed(format!(
+                    "Patch failed: {}\nRollback also failed for {} file(s):\n{}",
+                    err,
+                    rollback_errors.len(),
+                    rollback_msg
+                )));
+            }
             return Err(err);
         }
 
@@ -812,17 +825,24 @@ fn apply_pending_writes(pending: &[PendingWrite]) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn rollback_pending_writes(applied: &[PendingWrite]) {
+fn rollback_pending_writes(applied: &[PendingWrite]) -> Vec<(PathBuf, String)> {
+    let mut errors = Vec::new();
     for entry in applied.iter().rev() {
-        match entry.original.as_ref() {
-            Some(content) => {
-                let _ = fs::write(&entry.path, content);
-            }
+        let result = match entry.original.as_ref() {
+            Some(content) => fs::write(&entry.path, content).map_err(|e| e.to_string()),
             None => {
-                let _ = fs::remove_file(&entry.path);
+                if entry.path.exists() {
+                    fs::remove_file(&entry.path).map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
             }
+        };
+        if let Err(e) = result {
+            errors.push((entry.path.clone(), e));
         }
     }
+    errors
 }
 
 fn read_file_content(path: &PathBuf) -> Result<String, ToolError> {
@@ -1485,5 +1505,52 @@ diff --git a/b.txt b/b.txt
         assert_eq!(fuzz2, 0);
         assert!(lines.contains(&"modified5".to_string()));
         assert!(!lines.contains(&"line5".to_string()));
+    }
+
+    #[test]
+    fn test_rollback_pending_writes_reports_errors() {
+        let dir = tempdir().unwrap();
+        let file1 = dir.path().join("file1.txt");
+        let file2 = dir.path().join("file2.txt");
+
+        fs::write(&file1, "original1").unwrap();
+        fs::write(&file2, "original2").unwrap();
+
+        let applied = vec![
+            PendingWrite {
+                path: file1.clone(),
+                content: Some("modified1".to_string()),
+                original: Some("original1".to_string()),
+            },
+            PendingWrite {
+                path: file2.clone(),
+                content: Some("modified2".to_string()),
+                original: Some("original2".to_string()),
+            },
+        ];
+
+        let errors = rollback_pending_writes(&applied);
+        assert!(errors.is_empty(), "rollback should succeed for valid files");
+        assert_eq!(fs::read_to_string(&file1).unwrap(), "original1");
+        assert_eq!(fs::read_to_string(&file2).unwrap(), "original2");
+    }
+
+    #[test]
+    fn test_rollback_pending_writes_handles_new_files() {
+        let dir = tempdir().unwrap();
+        let new_file = dir.path().join("new_file.txt");
+
+        let applied = vec![PendingWrite {
+            path: new_file.clone(),
+            content: Some("new content".to_string()),
+            original: None,
+        }];
+
+        fs::write(&new_file, "new content").unwrap();
+        assert!(new_file.exists());
+
+        let errors = rollback_pending_writes(&applied);
+        assert!(errors.is_empty());
+        assert!(!new_file.exists(), "newly created file should be removed on rollback");
     }
 }

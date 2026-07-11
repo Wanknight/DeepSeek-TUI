@@ -30,6 +30,20 @@ use crate::utils::write_atomic;
 const ERROR_BODY_PREVIEW_BYTES: usize = 200;
 const MCP_HTTP_ACCEPT: &str = "application/json, text/event-stream";
 
+/// Maximum number of pages to follow during MCP discovery. A malicious
+/// server could otherwise return an infinite `nextCursor` stream and
+/// exhaust client memory.
+const MCP_DISCOVERY_MAX_PAGES: usize = 50;
+
+/// Maximum total number of items to accumulate across all discovery pages.
+/// Mirrors the per-list ceiling used elsewhere for untrusted-server data.
+const MCP_DISCOVERY_MAX_ITEMS: usize = 1000;
+
+/// Maximum response-body size accepted from an MCP HTTP endpoint.
+/// Responses larger than this are rejected to prevent memory-exhaustion
+/// attacks from compromised or malicious servers.
+const MCP_HTTP_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
 fn with_default_mcp_http_headers(
     request: reqwest::RequestBuilder,
     json_body: bool,
@@ -163,19 +177,64 @@ fn redact_body_preview(body: &str) -> String {
 /// Read up to `max_bytes` of a reqwest Response body and produce a single-line
 /// excerpt suitable for an error message. Best-effort — if the body can't be
 /// read, returns the literal string `<no body>`.
+///
+/// The read is truly bounded: we stream the body and stop at `max_bytes`,
+/// so a hostile server can't blow out memory by returning a gigabyte error
+/// page. We reuse the same ceiling for the body preview regardless of
+/// actual content length.
 async fn bounded_body_excerpt(response: reqwest::Response, max_bytes: usize) -> String {
-    let body_text = response.text().await.unwrap_or_default();
-    if body_text.is_empty() {
+    use futures_util::StreamExt;
+    let cap = max_bytes.min(MCP_HTTP_MAX_BODY_BYTES);
+    let mut stream = response.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(cap.min(8192));
+    let mut overflow = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(_) => break,
+        };
+        let remaining = cap.saturating_sub(buf.len());
+        if remaining == 0 {
+            overflow = true;
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            overflow = true;
+            break;
+        }
+    }
+    if buf.is_empty() {
         return "<no body>".to_string();
     }
-    let trimmed: String = body_text.chars().take(max_bytes).collect();
-    let suffix = if body_text.len() > trimmed.len() {
-        "…"
-    } else {
-        ""
-    };
-    let one_line = trimmed.replace(['\n', '\r'], " ");
+    let body_text = String::from_utf8_lossy(&buf);
+    let suffix = if overflow { "…" } else { "" };
+    let one_line = body_text.replace(['\n', '\r'], " ");
     format!("{}{}", redact_body_preview(&one_line), suffix)
+}
+
+/// Read up to `max_bytes` of a response body and return it as a String.
+/// Returns an error if the body exceeds the limit, so oversized responses
+/// from malicious MCP servers are rejected rather than exhausting memory.
+async fn read_bounded_response_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(max_bytes.min(8192));
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("failed to read response body chunk")?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!(
+                "MCP response body exceeds maximum size of {} bytes",
+                max_bytes
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).context("MCP response body is not valid UTF-8")
 }
 
 // === Configuration Types ===
@@ -540,6 +599,7 @@ pub struct SseTransport {
     endpoint_url: Option<String>,
     receiver: tokio::sync::mpsc::UnboundedReceiver<SseInbound>,
     pending_messages: VecDeque<Vec<u8>>,
+    network_policy: Option<NetworkPolicyDecider>,
 }
 
 enum SseInbound {
@@ -553,6 +613,7 @@ struct HttpTransport {
     base_url: String,
     cancel_token: tokio_util::sync::CancellationToken,
     endpoint_timeout: Duration,
+    network_policy: Option<NetworkPolicyDecider>,
 }
 
 enum HttpTransportMode {
@@ -582,6 +643,7 @@ impl SseTransport {
         url: String,
         cancel_token: tokio_util::sync::CancellationToken,
         endpoint_timeout: Duration,
+        network_policy: Option<NetworkPolicyDecider>,
     ) -> Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let client_clone = client.clone();
@@ -625,6 +687,7 @@ impl SseTransport {
             endpoint_url: None,
             receiver: rx,
             pending_messages: VecDeque::new(),
+            network_policy,
         };
         transport
             .wait_for_endpoint(&wait_cancel_token, endpoint_timeout)
@@ -750,7 +813,26 @@ impl SseTransport {
     }
 
     fn store_endpoint(&mut self, endpoint: &str) -> Result<()> {
-        self.endpoint_url = Some(Self::resolve_endpoint_url(&self.base_url, endpoint)?);
+        let resolved = Self::resolve_endpoint_url(&self.base_url, endpoint)?;
+        if let Some(policy) = &self.network_policy {
+            if let Some(host) = host_from_url(&resolved) {
+                match policy.policy().decide(&host) {
+                    Decision::Allow => {}
+                    Decision::Deny => {
+                        anyhow::bail!(
+                            "MCP SSE endpoint redirect to '{host}' blocked by network policy"
+                        );
+                    }
+                    Decision::Prompt => {
+                        anyhow::bail!(
+                            "MCP SSE endpoint redirect to '{host}' requires approval; \
+                             re-run after `/network allow {host}`"
+                        );
+                    }
+                }
+            }
+        }
+        self.endpoint_url = Some(resolved);
         Ok(())
     }
 
@@ -771,6 +853,7 @@ impl HttpTransport {
         headers: HashMap<String, String>,
         cancel_token: tokio_util::sync::CancellationToken,
         endpoint_timeout: Duration,
+        network_policy: Option<NetworkPolicyDecider>,
     ) -> Self {
         Self {
             mode: HttpTransportMode::Streamable(StreamableHttpTransport::new(
@@ -782,6 +865,7 @@ impl HttpTransport {
             base_url: url,
             cancel_token,
             endpoint_timeout,
+            network_policy,
         }
     }
 
@@ -791,6 +875,7 @@ impl HttpTransport {
             self.base_url.clone(),
             self.cancel_token.clone(),
             self.endpoint_timeout,
+            self.network_policy.clone(),
         )
         .await?;
         sse.send(msg).await?;
@@ -897,10 +982,9 @@ impl StreamableHttpTransport {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let body = response
-            .text()
+        let body = read_bounded_response_body(response, MCP_HTTP_MAX_BODY_BYTES)
             .await
-            .map_err(|err| StreamableSendError::Other(err.into()))?;
+            .map_err(|err| StreamableSendError::Other(err))?;
         self.store_response_body(content_type.as_deref(), &body)
             .map_err(StreamableSendError::Other)
     }
@@ -1119,6 +1203,7 @@ impl McpConnection {
                 config.headers.clone(),
                 cancel_token.clone(),
                 Duration::from_secs(connect_timeout_secs),
+                network_policy.cloned(),
             ))
         } else if let Some(command) = &config.command {
             let mut cmd = tokio::process::Command::new(command);
@@ -1253,7 +1338,15 @@ impl McpConnection {
     /// Discover available tools from the MCP server
     async fn discover_tools(&mut self) -> Result<()> {
         let mut cursor: Option<String> = None;
+        let mut page_count = 0;
         loop {
+            page_count += 1;
+            if page_count > MCP_DISCOVERY_MAX_PAGES {
+                anyhow::bail!(
+                    "MCP tools/list exceeded maximum page count ({})",
+                    MCP_DISCOVERY_MAX_PAGES
+                );
+            }
             let list_id = self.next_id();
             let params = match &cursor {
                 Some(c) => serde_json::json!({ "cursor": c }),
@@ -1273,14 +1366,16 @@ impl McpConnection {
             };
 
             if let Some(arr) = result.get("tools").and_then(|t| t.as_array()) {
+                if self.tools.len().saturating_add(arr.len()) > MCP_DISCOVERY_MAX_ITEMS {
+                    anyhow::bail!(
+                        "MCP tools/list exceeded maximum item count ({})",
+                        MCP_DISCOVERY_MAX_ITEMS
+                    );
+                }
                 for item in arr {
                     match serde_json::from_value::<McpTool>(item.clone()) {
                         Ok(tool) => self.tools.push(tool),
                         Err(err) => {
-                            // Skip individual malformed entries instead of
-                            // dropping the whole page (#1410). The old
-                            // `unwrap_or_default()` would silently throw
-                            // away every tool when one was misshapen.
                             tracing::debug!(target: "mcp", ?err, "skipping malformed tool item");
                         }
                     }
@@ -1295,9 +1390,6 @@ impl McpConnection {
                 break;
             }
         }
-        // Sort by tool name so the order the model sees doesn't depend on
-        // server-side pagination ordering — keeps the prompt prefix stable
-        // for cache-hit purposes (#1319).
         self.tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(())
     }
@@ -1305,7 +1397,15 @@ impl McpConnection {
     /// Discover available resources from the MCP server
     async fn discover_resources(&mut self) -> Result<()> {
         let mut cursor: Option<String> = None;
+        let mut page_count = 0;
         loop {
+            page_count += 1;
+            if page_count > MCP_DISCOVERY_MAX_PAGES {
+                anyhow::bail!(
+                    "MCP resources/list exceeded maximum page count ({})",
+                    MCP_DISCOVERY_MAX_PAGES
+                );
+            }
             let list_id = self.next_id();
             let params = match &cursor {
                 Some(c) => serde_json::json!({ "cursor": c }),
@@ -1325,6 +1425,12 @@ impl McpConnection {
             };
 
             if let Some(arr) = result.get("resources").and_then(|r| r.as_array()) {
+                if self.resources.len().saturating_add(arr.len()) > MCP_DISCOVERY_MAX_ITEMS {
+                    anyhow::bail!(
+                        "MCP resources/list exceeded maximum item count ({})",
+                        MCP_DISCOVERY_MAX_ITEMS
+                    );
+                }
                 for item in arr {
                     match serde_json::from_value::<McpResource>(item.clone()) {
                         Ok(resource) => self.resources.push(resource),
@@ -1349,7 +1455,15 @@ impl McpConnection {
     /// Discover available resource templates from the MCP server
     async fn discover_resource_templates(&mut self) -> Result<()> {
         let mut cursor: Option<String> = None;
+        let mut page_count = 0;
         loop {
+            page_count += 1;
+            if page_count > MCP_DISCOVERY_MAX_PAGES {
+                anyhow::bail!(
+                    "MCP resources/templates/list exceeded maximum page count ({})",
+                    MCP_DISCOVERY_MAX_PAGES
+                );
+            }
             let list_id = self.next_id();
             let params = match &cursor {
                 Some(c) => serde_json::json!({ "cursor": c }),
@@ -1373,6 +1487,12 @@ impl McpConnection {
                 .or_else(|| result.get("templates"))
                 .or_else(|| result.get("resource_templates"));
             if let Some(arr) = templates.and_then(|t| t.as_array()) {
+                if self.resource_templates.len().saturating_add(arr.len()) > MCP_DISCOVERY_MAX_ITEMS {
+                    anyhow::bail!(
+                        "MCP resources/templates/list exceeded maximum item count ({})",
+                        MCP_DISCOVERY_MAX_ITEMS
+                    );
+                }
                 for item in arr {
                     match serde_json::from_value::<McpResourceTemplate>(item.clone()) {
                         Ok(tmpl) => self.resource_templates.push(tmpl),
@@ -1397,7 +1517,15 @@ impl McpConnection {
     /// Discover available prompts from the MCP server
     async fn discover_prompts(&mut self) -> Result<()> {
         let mut cursor: Option<String> = None;
+        let mut page_count = 0;
         loop {
+            page_count += 1;
+            if page_count > MCP_DISCOVERY_MAX_PAGES {
+                anyhow::bail!(
+                    "MCP prompts/list exceeded maximum page count ({})",
+                    MCP_DISCOVERY_MAX_PAGES
+                );
+            }
             let list_id = self.next_id();
             let params = match &cursor {
                 Some(c) => serde_json::json!({ "cursor": c }),
@@ -1417,6 +1545,12 @@ impl McpConnection {
             };
 
             if let Some(arr) = result.get("prompts").and_then(|p| p.as_array()) {
+                if self.prompts.len().saturating_add(arr.len()) > MCP_DISCOVERY_MAX_ITEMS {
+                    anyhow::bail!(
+                        "MCP prompts/list exceeded maximum item count ({})",
+                        MCP_DISCOVERY_MAX_ITEMS
+                    );
+                }
                 for item in arr {
                     match serde_json::from_value::<McpPrompt>(item.clone()) {
                         Ok(prompt) => self.prompts.push(prompt),
@@ -3658,7 +3792,7 @@ mod tests {
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/sse");
         let mut transport =
-            SseTransport::connect(client, url, cancel_token.clone(), Duration::from_secs(2))
+            SseTransport::connect(client, url, cancel_token.clone(), Duration::from_secs(2), None)
                 .await
                 .unwrap();
 
@@ -3743,7 +3877,7 @@ mod tests {
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/sse");
         let mut transport =
-            SseTransport::connect(client, url, cancel_token.clone(), Duration::from_secs(2))
+            SseTransport::connect(client, url, cancel_token.clone(), Duration::from_secs(2), None)
                 .await
                 .unwrap();
 
