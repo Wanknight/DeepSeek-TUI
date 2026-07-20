@@ -271,7 +271,7 @@ impl ToolSpec for FetchUrlTool {
 /// Check if an IP address is loopback, private, link-local, cloud-metadata,
 /// multicast, or reserved — all addresses that should not be reachable via
 /// an LLM-initiated fetch_url request (SSRF prevention).
-fn is_restricted_ip(ip: &std::net::IpAddr) -> bool {
+pub(crate) fn is_restricted_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             v4.is_loopback()

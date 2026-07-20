@@ -402,32 +402,28 @@ impl SandboxManager {
 
     /// Prepare a Landlock-sandboxed execution environment (Linux).
     ///
-    /// Note: Landlock restricts the current process, so for subprocess sandboxing
-    /// we would need a helper binary. For now, this prepares the environment with
-    /// appropriate markers but doesn't actually apply Landlock (would need helper).
+    /// **SECURITY NOTE**: Landlock sandboxing is NOT YET IMPLEMENTED.
+    /// This function returns `SandboxType::None` to avoid false security claims.
+    /// A real implementation would require a helper binary that:
+    /// 1. Sets up the Landlock ruleset based on policy
+    /// 2. Applies restrictions to itself
+    /// 3. Execs the target command
+    ///
+    /// Do not change `sandbox_type` to `LinuxLandlock` until the helper is complete.
     #[cfg(target_os = "linux")]
     fn prepare_landlock(spec: &CommandSpec) -> ExecEnv {
         // Build the original command
         let mut command = vec![spec.program.clone()];
         command.extend(spec.args.clone());
 
-        // Add sandbox indicator to environment
-        let mut env = spec.env.clone();
-        env.insert("DEEPSEEK_SANDBOX".to_string(), "landlock".to_string());
-
-        // Note: Full Landlock implementation would use a helper binary that:
-        // 1. Sets up the Landlock ruleset based on policy
-        // 2. Applies restrictions to itself
-        // 3. Execs the target command
-        //
-        // For now, we just mark that Landlock would be used
-
+        // SECURITY: Return SandboxType::None because Landlock is not actually applied.
+        // Using SandboxType::LinuxLandlock here would create a false sense of security.
         ExecEnv {
             command,
             cwd: spec.cwd.clone(),
-            env,
+            env: spec.env.clone(),
             timeout: spec.timeout,
-            sandbox_type: SandboxType::LinuxLandlock,
+            sandbox_type: SandboxType::None, // NOT sandboxed until helper is implemented
             policy: spec.sandbox_policy.clone(),
         }
     }
@@ -662,5 +658,31 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert_eq!(format!("{}", SandboxType::MacosSeatbelt), "macos-seatbelt");
+    }
+
+    /// SECURITY TEST: Verify that Landlock sandboxing returns None type
+    /// until the helper binary is properly implemented.
+    /// This prevents false security claims where is_sandboxed() would return true
+    /// but no actual sandboxing is applied.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_landlock_returns_none_until_implemented() {
+        let spec = CommandSpec::shell(
+            "echo test",
+            PathBuf::from("/tmp"),
+            Duration::from_secs(30),
+        )
+        .with_policy(SandboxPolicy::WorkspaceWrite);
+
+        let env = SandboxManager::new().prepare(&spec);
+
+        // SECURITY: Until Landlock helper is implemented, sandbox_type MUST be None.
+        // Do not change this assertion without completing the implementation.
+        assert_eq!(
+            env.sandbox_type,
+            SandboxType::None,
+            "Landlock sandbox must return None type until helper binary is implemented"
+        );
+        assert!(!env.is_sandboxed(), "is_sandboxed() must return false for incomplete Landlock");
     }
 }

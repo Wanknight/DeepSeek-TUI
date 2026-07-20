@@ -1064,7 +1064,49 @@ fn check_network_policy(url: &str, context: &ToolContext) -> Result<(), ToolErro
     }
 }
 
+/// SSRF protection: Validate that a URL does not point to a restricted IP address.
+/// This prevents access to cloud metadata endpoints (169.254.169.254),
+/// localhost services, and internal networks.
+fn validate_ssrf_protection(url: &str) -> Result<(), ToolError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| ToolError::invalid_input(format!("Invalid URL: {e}")))?;
+
+    let host = parsed.host_str()
+        .ok_or_else(|| ToolError::invalid_input("URL must include a host"))?;
+
+    // Block literal localhost
+    if host == "localhost" || host == "localhost.localdomain" {
+        return Err(ToolError::permission_denied(
+            "requests to localhost are not allowed"
+        ));
+    }
+
+    // Handle bracketed IPv6 literals: [::1] -> ::1
+    let ip_candidate = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+
+    // Check if host is a literal IP address
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        if super::fetch_url::is_restricted_ip(&ip) {
+            return Err(ToolError::permission_denied(format!(
+                "IP {ip} is a restricted address (private/loopback/link-local)"
+            )));
+        }
+        return Ok(());
+    }
+
+    // For hostnames, we cannot check DNS here without async,
+    // but reqwest will resolve. The primary SSRF vectors
+    // (literal IPs, localhost) are blocked above.
+    Ok(())
+}
+
 async fn fetch_page(url: &str, timeout_ms: u64) -> Result<WebPage, ToolError> {
+    // SSRF protection: validate URL before making request
+    validate_ssrf_protection(url)?;
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
         .user_agent(USER_AGENT)
@@ -1804,6 +1846,61 @@ mod tests {
         assert!(looks_like_url("https://example.com"));
         assert!(looks_like_url("http://example.com"));
         assert!(!looks_like_url("turn0search0"));
+    }
+
+    #[test]
+    fn ssrf_blocks_cloud_metadata_endpoint() {
+        let err = validate_ssrf_protection("http://169.254.169.254/latest/meta-data")
+            .expect_err("cloud metadata IP should be blocked");
+        assert!(format!("{err}").contains("restricted address"));
+    }
+
+    #[test]
+    fn ssrf_blocks_localhost() {
+        let err = validate_ssrf_protection("http://localhost/admin")
+            .expect_err("localhost should be blocked");
+        assert!(format!("{err}").contains("localhost"));
+    }
+
+    #[test]
+    fn ssrf_blocks_private_ipv4() {
+        let cases = [
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/router",
+            "http://172.16.0.1/corp",
+            "http://127.0.0.1/local",
+        ];
+        for url in cases {
+            let err = validate_ssrf_protection(url)
+                .expect_err(&format!("private IP in {} should be blocked", url));
+            assert!(format!("{err}").contains("restricted"));
+        }
+    }
+
+    #[test]
+    fn ssrf_blocks_ipv6_loopback() {
+        let err = validate_ssrf_protection("http://[::1]/admin")
+            .expect_err("IPv6 loopback should be blocked");
+        assert!(format!("{err}").contains("restricted"));
+    }
+
+    #[test]
+    fn ssrf_blocks_ipv4_mapped_ipv6() {
+        let err = validate_ssrf_protection("http://[::ffff:127.0.0.1]/admin")
+            .expect_err("IPv4-mapped IPv6 loopback should be blocked");
+        assert!(format!("{err}").contains("restricted"));
+    }
+
+    #[test]
+    fn ssrf_allows_public_ip() {
+        validate_ssrf_protection("http://93.184.216.34/public")
+            .expect("public IP should be allowed");
+    }
+
+    #[test]
+    fn ssrf_allows_public_hostname() {
+        validate_ssrf_protection("https://example.com/page")
+            .expect("public hostname should be allowed");
     }
 
     #[test]
