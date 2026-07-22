@@ -1072,14 +1072,11 @@ impl Engine {
                     } else {
                         None
                     };
-                    Some(
+                    runtime.map(|rt| {
                         builder
-                            .with_subagent_tools(
-                                self.subagent_manager.clone(),
-                                runtime.expect("sub-agent runtime should exist with active client"),
-                            )
-                            .build(tool_context),
-                    )
+                            .with_subagent_tools(self.subagent_manager.clone(), rt)
+                            .build(tool_context)
+                    })
                 } else {
                     Some(builder.build(tool_context))
                 }

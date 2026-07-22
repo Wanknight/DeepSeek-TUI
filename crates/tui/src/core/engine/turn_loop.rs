@@ -16,10 +16,16 @@ impl Engine {
         mode: AppMode,
         force_update_plan_first: bool,
     ) -> (TurnOutcomeStatus, Option<String>) {
-        let client = self
-            .deepseek_client
-            .clone()
-            .expect("DeepSeek client should be configured");
+        let Some(client) = self.deepseek_client.clone() else {
+            let message = self
+                .deepseek_client_error
+                .as_deref()
+                .map(|err| format!("Failed to start turn: {err}"))
+                .unwrap_or_else(|| {
+                    "Failed to start turn: API client not configured".to_string()
+                });
+            return (TurnOutcomeStatus::Failed, Some(message));
+        };
 
         let mut consecutive_tool_error_steps = 0u32;
         let mut turn_error: Option<String> = None;
