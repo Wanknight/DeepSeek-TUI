@@ -11,7 +11,7 @@
 //! | Tool           | Key                                      |
 //! |---------------|------------------------------------------|
 //! | `apply_patch`  | `patch:<hash of file paths>`             |
-//! | `exec_shell`   | `shell:<command prefix (first 3 tokens)>` |
+//! | `exec_shell`   | `shell:<all positional tokens>`          |
 //! | `fetch_url`    | `net:<hostname>`                         |
 //! | everything else| `tool:<tool_name>`                       |
 //!
@@ -19,11 +19,9 @@
 //! `ApprovedForSession` flag. When true, the approval is reused for the
 //! remainder of the session; when false, it is a one‑shot grant (future
 //! calls with the same fingerprint still prompt).
-
-use std::collections::HashMap;
+//!
+//! use std::collections::HashMap;
 use std::time::Instant;
-
-use crate::command_safety::classify_command;
 
 /// The fingerprint of a tool call — stable enough to match repeated
 /// calls but specific enough to avoid privilege confusion.
@@ -143,16 +141,20 @@ pub fn build_approval_key(tool_name: &str, input: &serde_json::Value) -> Approva
 
 /// Return the canonical command prefix for the shell command in `input`.
 ///
-/// Uses [`classify_command`] from the arity dictionary so that
-/// `auto_allow = ["git status"]` correctly matches `git status -s` and
-/// `git status --porcelain` without also matching `git push`.
+/// Collects all positional (non-flag) tokens to create a unique cache key.
+/// Flags (tokens starting with `-`) are excluded to allow repeated calls
+/// with different flags to share the same cache entry.
 fn command_prefix(input: &serde_json::Value) -> String {
     let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     if tokens.is_empty() {
         return "<empty>".to_string();
     }
-    classify_command(&tokens)
+    let positional: Vec<&str> = tokens.iter().filter(|t| !t.starts_with('-')).collect();
+    if positional.is_empty() {
+        return "<empty>".to_string();
+    }
+    positional.join(" ")
 }
 
 /// Hash the sorted set of file paths referenced by a patch input.
@@ -248,6 +250,29 @@ mod tests {
         let key_a = build_approval_key("exec_shell", &json!({"command": "cargo build"}));
         let key_b = build_approval_key("exec_shell", &json!({"command": "cargo build --release"}));
         assert_eq!(key_a, key_b);
+    }
+
+    #[test]
+    fn different_git_subcommands_produce_different_keys() {
+        let key_status = build_approval_key("exec_shell", &json!({"command": "git status"}));
+        let key_push = build_approval_key("exec_shell", &json!({"command": "git push origin main"}));
+        let key_reset = build_approval_key("exec_shell", &json!({"command": "git reset --hard HEAD"}));
+        let key_rm = build_approval_key("exec_shell", &json!({"command": "git rm -rf docs"}));
+        assert_ne!(key_status, key_push);
+        assert_ne!(key_status, key_reset);
+        assert_ne!(key_status, key_rm);
+        assert_ne!(key_push, key_reset);
+        assert_ne!(key_push, key_rm);
+        assert_ne!(key_reset, key_rm);
+    }
+
+    #[test]
+    fn same_git_subcommand_with_different_flags_produce_same_key() {
+        let key_a = build_approval_key("exec_shell", &json!({"command": "git status"}));
+        let key_b = build_approval_key("exec_shell", &json!({"command": "git status -s"}));
+        let key_c = build_approval_key("exec_shell", &json!({"command": "git status --porcelain"}));
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_a, key_c);
     }
 
     #[test]
